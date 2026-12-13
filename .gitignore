@@ -1,0 +1,7 @@
+.build/
+.swiftpm/
+*.app/
+*.zip
+*.dmg
+appcast.xml
+.DS_Store

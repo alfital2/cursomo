@@ -1,0 +1,138 @@
+name: Build and release
+
+# Every push to main builds the app as a check.
+# Pushing a tag like v1.2.0 also publishes a GitHub release with the app and the Sparkle appcast.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-15
+    env:
+      IS_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Work out the version
+        run: |
+          if [[ "$IS_RELEASE" == "true" ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="0.0.0-dev"
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "BUILD=$(git rev-list --count HEAD)" >> "$GITHUB_ENV"
+
+      - name: Import the Developer ID certificate (optional)
+        env:
+          CERT_P12: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          if [[ -z "$CERT_P12" ]]; then
+            echo "No certificate secret, so the app will be ad-hoc signed and not notarized."
+            echo "SIGN_IDENTITY=-" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          echo "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -P "$CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/cert.p12"
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | awk -F'"' '/Developer ID Application/ { print $2; exit }')
+          echo "SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: ./build.sh
+
+      - name: Notarize (optional)
+        if: env.SIGN_IDENTITY != '-'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          if [[ -z "$APPLE_ID" ]]; then
+            echo "No notary secrets, so skipping notarization."
+            exit 0
+          fi
+          ditto -c -k --keepParent Cursomo.app "$RUNNER_TEMP/notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
+          xcrun stapler staple Cursomo.app
+          spctl --assess --type execute --verbose Cursomo.app
+          ./package.sh
+
+      - name: Sign the update and write the appcast
+        if: env.IS_RELEASE == 'true'
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: |
+          if [[ -z "$SPARKLE_PRIVATE_KEY" ]]; then
+            echo "SPARKLE_PRIVATE_KEY secret is missing" >&2
+            exit 1
+          fi
+          SIGN_UPDATE="$(find .build/artifacts -type f -name sign_update -perm -u+x | head -n1)"
+          if [[ -z "$SIGN_UPDATE" ]]; then
+            SPARKLE_VERSION=$(jq -r '.pins[] | select(.identity == "sparkle") | .state.version' Package.resolved)
+            curl -fsSL -o "$RUNNER_TEMP/sparkle.tar.xz" \
+              "https://github.com/sparkle-project/Sparkle/releases/download/$SPARKLE_VERSION/Sparkle-$SPARKLE_VERSION.tar.xz"
+            mkdir -p "$RUNNER_TEMP/sparkle"
+            tar -xf "$RUNNER_TEMP/sparkle.tar.xz" -C "$RUNNER_TEMP/sparkle"
+            SIGN_UPDATE="$RUNNER_TEMP/sparkle/bin/sign_update"
+          fi
+          KEY_FILE="$RUNNER_TEMP/sparkle_key"
+          printf '%s' "$SPARKLE_PRIVATE_KEY" > "$KEY_FILE"
+          SIGNATURE_ATTRS="$("$SIGN_UPDATE" --ed-key-file "$KEY_FILE" Cursomo.zip)"
+          rm -f "$KEY_FILE"
+          python3 scripts/make_appcast.py \
+            --version "$VERSION" --build "$BUILD" \
+            --url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/Cursomo.zip" \
+            --notes "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${GITHUB_REF_NAME}" \
+            --signature-attrs "$SIGNATURE_ATTRS" > appcast.xml
+          cat appcast.xml
+
+      - name: Check the signature against the key in the app
+        if: env.IS_RELEASE == 'true'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet cryptography
+          "$RUNNER_TEMP/venv/bin/python" scripts/verify_update.py Cursomo.app/Contents/Info.plist Cursomo.zip appcast.xml
+
+      - name: Publish the release
+        if: env.IS_RELEASE == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" Cursomo.zip Cursomo.dmg appcast.xml --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" Cursomo.zip Cursomo.dmg appcast.xml \
+              --title "Cursomo $VERSION" --generate-notes
+          fi
+
+      - name: Keep the build
+        if: env.IS_RELEASE != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cursomo-${{ github.sha }}
+          path: |
+            Cursomo.zip
+            Cursomo.dmg
