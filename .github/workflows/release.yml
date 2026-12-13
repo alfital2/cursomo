@@ -1,11 +1,14 @@
 name: Build and release
 
 # Every push to main builds the app as a check.
-# Pushing a tag like v1.2.0 also publishes a GitHub release with the app and the Sparkle appcast.
+# Pushing a tag like v1.2.0, or publishing a release named after one in GitHub,
+# attaches the app and the Sparkle appcast to that release.
 on:
   push:
     branches: [main]
     tags: ['v*']
+  release:
+    types: [published]
   pull_request:
   workflow_dispatch:
 

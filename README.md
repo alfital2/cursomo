@@ -41,7 +41,7 @@ This builds `Cursomo.app`, `Cursomo.zip` and `Cursomo.dmg`. It signs with your D
 
 ## Releasing
 
-Push a tag like `v1.2.0`. The GitHub Actions workflow builds the app, signs the update for Sparkle, and publishes a release with the dmg, the zip and `appcast.xml`, which installed copies read to find updates.
+Push a tag like `v1.2.0`, or publish a release with such a tag on GitHub. The GitHub Actions workflow builds the app, signs the update for Sparkle, and publishes a release with the dmg, the zip and `appcast.xml`, which installed copies read to find updates.
 
 Repository secrets used by the workflow:
 
