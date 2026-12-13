@@ -25,7 +25,7 @@
     <key>SUFeedURL</key>
     <string>https://github.com/alfital2/cursomo/releases/latest/download/appcast.xml</string>
     <key>SUPublicEDKey</key>
-    <string>PBUuD60ylgbO151L183vcO5pxXF+9gC9YbtmjPrSSeY=</string>
+    <string>xqV43oRvaZcFN8O7+6kcnAwcC57xZ07Macsn47/sJ+0=</string>
     <key>SUEnableAutomaticChecks</key>
     <true/>
     <key>SUScheduledCheckInterval</key>
