@@ -405,7 +405,8 @@ struct UsageView: View {
         let requestCard = {
             ChartCard(title: "Today",
                       detail: "\(stats.todayCount) requests · \(Money.fmt(stats.todayCost)) billed") {
-                RequestSparkline(points: stats.todayPoints, height: h) { id in
+                RequestSparkline(points: stats.todayPoints, height: h,
+                                 externalHighlight: model.hoverEventId ?? model.highlightedEventId) { id in
                     model.jumpToEvent(id: id)
                 }
             }
@@ -700,6 +701,8 @@ struct ModelSpendChart: View {
     var body: some View {
         let maxCost = self.maxCost
         let barH: CGFloat = compact ? 7 : 9
+        // Scroll instead of overflowing: on short windows the rows used to spill over the card title.
+        ScrollView(.vertical, showsIndicators: false) {
         VStack(alignment: .leading, spacing: compact ? 5 : 8) {
             ForEach(Array(models.enumerated()), id: \.element.name) { index, row in
                 VStack(alignment: .leading, spacing: compact ? 2 : 4) {
@@ -725,7 +728,9 @@ struct ModelSpendChart: View {
             }
             Spacer(minLength: 0)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .frame(maxWidth: .infinity, alignment: .top)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .frame(minHeight: height)
     }
 
@@ -738,6 +743,8 @@ struct RequestSparkline: View {
     let points: [RequestPoint]
     var height: CGFloat = 90
     var onSelect: (String) -> Void = { _ in }
+    /// Event id highlighted from elsewhere (e.g. hovering a row in "Recent requests").
+    var externalHighlight: String? = nil
     @State private var hovered: RequestPoint?
 
     var body: some View {
@@ -753,8 +760,9 @@ struct RequestSparkline: View {
                 x: .value("Time", point.date),
                 y: .value("Cost", point.cost)
             )
-            .foregroundStyle(hovered?.id == point.id ? Color.white : Palette.month)
-            .symbolSize(hovered?.id == point.id ? 72 : 32)
+            .foregroundStyle(activeId == point.id ? Color.white : Palette.month)
+            .symbolSize(activeId == point.id ? 80 : 32)
+            .shadow(color: activeId == point.id ? Palette.month : .clear, radius: 6)
         }
         .chartYAxis {
             AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) { value in
@@ -782,17 +790,27 @@ struct RequestSparkline: View {
                     .onContinuousHover { phase in
                         switch phase {
                         case .active(let loc):
-                            hovered = nearest(toX: loc.x - plot.origin.x, proxy: proxy)
+                            // Only react when the pointer is actually near a dot. Otherwise the
+                            // active dot and tooltip jump around while moving across empty space.
+                            // Same rule as the click: the nearest dot within 20 pt of the pointer.
+                            let next = point(near: loc, origin: plot.origin, proxy: proxy, maxDistance: 20)
+                            if next?.id != hovered?.id { hovered = next }
                         case .ended:
                             hovered = nil
                         }
                     }
-                    .onTapGesture {
-                        if let hovered { onSelect(hovered.id) }
-                    }
+                    .gesture(
+                        SpatialTapGesture().onEnded { value in
+                            // Generous radius so a slightly-off click still lands on a dot.
+                            if let hit = point(near: value.location, origin: plot.origin, proxy: proxy, maxDistance: 18) {
+                                onSelect(hit.id)
+                            }
+                        }
+                    )
                     .overlay(alignment: .topLeading) {
                         if let hovered, let x = proxy.position(forX: hovered.date) {
                             tooltip(for: hovered)
+                                .allowsHitTesting(false)
                                 .offset(
                                     x: min(max(plot.origin.x + x - 70, 4), max(4, plot.maxX - 144)),
                                     y: plot.origin.y + 6
@@ -806,12 +824,23 @@ struct RequestSparkline: View {
     }
 
     private var yMax: Double {
-        max(points.map(\.cost).max() ?? 0, 0.5)
+        max((points.map(\.cost).max() ?? 0) * 1.15, 0.5)
     }
 
-    private func nearest(toX x: CGFloat, proxy: ChartProxy) -> RequestPoint? {
-        guard let date: Date = proxy.value(atX: x), !points.isEmpty else { return nil }
-        return points.min(by: { abs($0.date.timeIntervalSince(date)) < abs($1.date.timeIntervalSince(date)) })
+    /// The dot to show as active: the one under the pointer, otherwise the one hovered in the request list.
+    private var activeId: String? { hovered?.id ?? externalHighlight }
+
+    /// Nearest dot in 2D (not just by time), so dense clusters resolve to the dot actually clicked.
+    private func point(near loc: CGPoint, origin: CGPoint, proxy: ChartProxy, maxDistance: CGFloat) -> RequestPoint? {
+        let target = CGPoint(x: loc.x - origin.x, y: loc.y - origin.y)
+        var best: (point: RequestPoint, distance: CGFloat)?
+        for p in points {
+            guard let x = proxy.position(forX: p.date), let y = proxy.position(forY: p.cost) else { continue }
+            let d = hypot(x - target.x, y - target.y)
+            guard d <= maxDistance else { continue }
+            if best == nil || d < best!.distance { best = (p, d) }
+        }
+        return best?.point
     }
 
     private func tooltip(for point: RequestPoint) -> some View {
@@ -870,6 +899,9 @@ struct RecentPager: View {
                 VStack(spacing: compact ? 4 : 6) {
                     ForEach(model.pagedEvents, id: \.eventId) { event in
                         RecentRow(event: event, highlighted: event.eventId == model.highlightedEventId)
+                            .onHover { hovering in
+                                model.hoverEventId = hovering ? event.eventId : nil
+                            }
                     }
                 }
             }
@@ -1309,16 +1341,21 @@ final class UsageModel: ObservableObject {
     @Published var layout = PanelLayout.fallback
     @Published var requestPage = 0
     @Published var highlightedEventId: String?
+    /// Set while the pointer is over a row in "Recent requests"; lights up its chart dot.
+    @Published var hoverEventId: String?
     @Published private(set) var token: String = Keychain.load() ?? ""
     private var highlightToken = 0
 
     private var pageSize: Int { layout.tight ? 3 : 5 }
 
+    /// Recent requests with log-only companion records removed.
+    var visibleRecentEvents: [UsageEvent] { recentEvents.filter { !$0.isLogOnly } }
+
     var pagedEvents: [UsageEvent] {
-        Array(recentEvents.dropFirst(requestPage * pageSize).prefix(pageSize))
+        Array(visibleRecentEvents.dropFirst(requestPage * pageSize).prefix(pageSize))
     }
 
-    var pageCount: Int { max(1, Int(ceil(Double(recentEvents.count) / Double(pageSize)))) }
+    var pageCount: Int { max(1, Int(ceil(Double(visibleRecentEvents.count) / Double(pageSize)))) }
     var pageLabel: String { "\(requestPage + 1)/\(pageCount)" }
     var canPageOlder: Bool { requestPage + 1 < pageCount }
     var canPageNewer: Bool { requestPage > 0 }
@@ -1332,7 +1369,7 @@ final class UsageModel: ObservableObject {
     }
 
     func jumpToEvent(id: String) {
-        guard let idx = recentEvents.firstIndex(where: { $0.eventId == id }) else { return }
+        guard let idx = visibleRecentEvents.firstIndex(where: { $0.eventId == id }) else { return }
         requestPage = idx / pageSize
         highlightToken += 1
         let token = highlightToken
@@ -1489,6 +1526,15 @@ struct UsageEvent: Decodable {
     var billedCents: Double {
         if isFree { return 0 }
         return max(chargedCents ?? 0, 0)
+    }
+
+    /// Companion record Cursor logs next to a real request: no tokens and nothing charged.
+    /// Hidden from the Recent requests list (totals are unaffected).
+    var isLogOnly: Bool {
+        let t = tokenUsage
+        let tokens = (t?.inputTokens ?? 0) + (t?.outputTokens ?? 0)
+            + (t?.cacheReadTokens ?? 0) + (t?.cacheWriteTokens ?? 0)
+        return tokens == 0 && billedCents == 0
     }
 
     /// Everything this call took out of the plan: cash charged plus included credit used.
