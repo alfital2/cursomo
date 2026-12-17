@@ -124,8 +124,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" Cursomo.zip Cursomo.dmg appcast.xml --clobber
+          # Never replace files already on a release: they may be notarized builds uploaded by hand.
+          if ASSETS="$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')"; then
+            if grep -qxE 'Cursomo\.zip|Cursomo\.dmg|appcast\.xml' <<< "$ASSETS"; then
+              echo "::notice::$GITHUB_REF_NAME already has app files, so they were left as they are."
+              exit 0
+            fi
+            gh release upload "$GITHUB_REF_NAME" Cursomo.zip Cursomo.dmg appcast.xml
           else
             gh release create "$GITHUB_REF_NAME" Cursomo.zip Cursomo.dmg appcast.xml \
               --title "Cursomo $VERSION" --generate-notes
