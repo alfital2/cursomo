@@ -1532,8 +1532,11 @@ struct UsageEvent: Decodable {
     /// Hidden from the Recent requests list (totals are unaffected).
     var isLogOnly: Bool {
         let t = tokenUsage
-        let tokens = (t?.inputTokens ?? 0) + (t?.outputTokens ?? 0)
-            + (t?.cacheReadTokens ?? 0) + (t?.cacheWriteTokens ?? 0)
+        // Summed in steps: older Swift compilers time out on this as one expression.
+        var tokens = t?.inputTokens ?? 0
+        tokens += t?.outputTokens ?? 0
+        tokens += t?.cacheReadTokens ?? 0
+        tokens += t?.cacheWriteTokens ?? 0
         return tokens == 0 && billedCents == 0
     }
 
